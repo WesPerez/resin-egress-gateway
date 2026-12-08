@@ -1,106 +1,126 @@
+# Daily CI: one release build; HTTP checks always run; extra checks follow changed paths.
 name: Test and publish image
-
-on:
+'on':
   push:
-    branches: [main]
-  pull_request:
+    branches:
+    - main
+  pull_request: null
   workflow_dispatch:
-
+    inputs:
+      extended:
+        description: Run additional checks explicitly
+        type: boolean
+        default: false
 permissions:
   contents: read
   packages: write
-
 concurrency:
   group: resin-egress-gateway-${{ github.ref }}
   cancel-in-progress: false
-
 env:
   CI_FALLBACK_CONTRACT: '1'
-  CI_FALLBACK_PR_SKIPPED_JOBS: '["publish"]'
-  CI_FALLBACK_SKIP_RULES: '[{"event":"workflow_dispatch","except_refs":["refs/heads/main"],"jobs":["publish"]}]'
   SOURCE_REPOSITORY: ${{ vars.CI_PRIMARY_REPOSITORY || github.repository }}
   IMAGE_NAME: ghcr.io/wesperez/resin-egress-gateway
-
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: 1.25.12
-          cache: true
-      - name: Check formatting
-        run: test -z "$(gofmt -l cmd internal)"
-      - name: Vet
-        run: go vet ./...
-      - name: Race tests
-        run: go test -race -count=1 -shuffle=on ./...
-
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        fetch-depth: 0
+    - name: Select affected checks from the complete source change
+      id: scope
+      env:
+        CI_SOURCE_CHANGE_SCOPE: ${{ vars.CI_SOURCE_CHANGE_SCOPE }}
+        CI_SOURCE_SHA: ${{ vars.CI_SOURCE_SHA || github.sha }}
+        CI_PRIMARY_REPOSITORY: ${{ vars.CI_PRIMARY_REPOSITORY || github.repository }}
+      run: |
+        python3 -B ci/ci_scope.py --group runtime=cmd/,internal/,go.mod,go.sum,ci/ci_scope.py
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+      with:
+        go-version: 1.25.12
+        cache: true
+      if: inputs.extended == true || steps.scope.outputs.runtime == 'true'
+    - name: Check formatting
+      run: test -z "$(gofmt -l cmd internal)"
+      if: inputs.extended == true || steps.scope.outputs.runtime == 'true'
+    - name: Vet
+      run: go vet ./...
+      if: inputs.extended == true || steps.scope.outputs.runtime == 'true'
+    - name: Race tests
+      run: go test -race -count=1 -shuffle=on ./...
+      if: inputs.extended == true || steps.scope.outputs.runtime == 'true'
   publish:
-    if: (vars.CI_SOURCE_EVENT || github.event_name) != 'pull_request' && (vars.CI_SOURCE_REF || github.ref) == 'refs/heads/main'
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ vars.CI_PRIMARY_OWNER || github.repository_owner }}
-          password: ${{ secrets.CI_PUBLISH_TOKEN || secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
-        id: meta
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: type=sha,format=long,prefix=sha-
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ env.SOURCE_REPOSITORY }}
-            org.opencontainers.image.revision=${{ github.sha }}
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        id: image
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          push: true
-          build-args: VERSION=${{ github.sha }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Check that this run is still main HEAD
-        id: main_head
-        shell: bash
-        run: |
-          set -euo pipefail
-          current_head="$(git ls-remote "https://github.com/${SOURCE_REPOSITORY}.git" refs/heads/main | awk '{print $1}')"
-          if [[ "$current_head" == "$GITHUB_SHA" ]]; then
-            echo 'promote=true' >>"$GITHUB_OUTPUT"
-          else
-            echo 'promote=false' >>"$GITHUB_OUTPUT"
-          fi
-      - name: Promote immutable image to main
-        if: steps.main_head.outputs.promote == 'true'
-        run: >-
-          docker buildx imagetools create
-          --tag "${IMAGE_NAME}:main"
-          "${IMAGE_NAME}:sha-${GITHUB_SHA}"
-
-      - name: Record published image
-        env:
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re
-          digest = os.environ['IMAGE_DIGEST']
-          assert re.fullmatch(r'sha256:[0-9a-f]{64}', digest)
-          with open('image-metadata.json', 'w') as output:
-              json.dump({'repository': os.environ['SOURCE_REPOSITORY'], 'revision': os.environ['GITHUB_SHA'], 'image': os.environ['IMAGE_NAME'], 'digest': digest}, output)
-          PY
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: image-metadata
-          path: image-metadata.json
-          if-no-files-found: error
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+    - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+    - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+      with:
+        registry: ghcr.io
+        username: ${{ vars.CI_PRIMARY_OWNER || github.repository_owner }}
+        password: ${{ secrets.CI_PUBLISH_TOKEN || secrets.GITHUB_TOKEN }}
+      if: (vars.CI_SOURCE_EVENT || github.event_name) != 'pull_request' && (vars.CI_SOURCE_REF || github.ref) == 'refs/heads/main'
+    - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051
+      id: meta
+      with:
+        images: ${{ env.IMAGE_NAME }}
+        tags: type=sha,format=long,prefix=sha-
+        labels: |
+          org.opencontainers.image.source=https://github.com/${{ env.SOURCE_REPOSITORY }}
+          org.opencontainers.image.revision=${{ github.sha }}
+    - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+      id: image
+      with:
+        context: .
+        file: Dockerfile
+        platforms: linux/amd64
+        push: ${{ (vars.CI_SOURCE_EVENT || github.event_name) != 'pull_request' && (vars.CI_SOURCE_REF || github.ref) == 'refs/heads/main' }}
+        build-args: VERSION=${{ github.sha }}
+        tags: ${{ (vars.CI_SOURCE_EVENT || github.event_name) == 'pull_request' && 'resin-egress-gateway-ci:local' || steps.meta.outputs.tags
+          }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        load: true
+    - name: Verify the built image over HTTP
+      env:
+        IMAGE: ${{ (vars.CI_SOURCE_EVENT || github.event_name) == 'pull_request' && 'resin-egress-gateway-ci:local' || steps.meta.outputs.tags
+          }}
+      run: |
+        python3 -B ci/http_smoke.py
+    - name: Check that this run is still main HEAD
+      id: main_head
+      shell: bash
+      run: |
+        set -euo pipefail
+        current_head="$(git ls-remote "https://github.com/${SOURCE_REPOSITORY}.git" refs/heads/main | awk '{print $1}')"
+        if [[ "$current_head" == "$GITHUB_SHA" ]]; then
+          echo 'promote=true' >>"$GITHUB_OUTPUT"
+        else
+          echo 'promote=false' >>"$GITHUB_OUTPUT"
+        fi
+      if: (vars.CI_SOURCE_EVENT || github.event_name) != 'pull_request' && (vars.CI_SOURCE_REF || github.ref) == 'refs/heads/main'
+    - name: Promote immutable image to main
+      if: (vars.CI_SOURCE_EVENT || github.event_name) != 'pull_request' && (vars.CI_SOURCE_REF || github.ref) == 'refs/heads/main' && steps.main_head.outputs.promote
+        == 'true'
+      run: docker buildx imagetools create --tag "${IMAGE_NAME}:main" "${IMAGE_NAME}:sha-${GITHUB_SHA}"
+    - name: Record published image
+      env:
+        IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+      run: |
+        python3 - <<'PY'
+        import json, os, re
+        digest = os.environ['IMAGE_DIGEST']
+        assert re.fullmatch(r'sha256:[0-9a-f]{64}', digest)
+        with open('image-metadata.json', 'w') as output:
+            json.dump({'repository': os.environ['SOURCE_REPOSITORY'], 'revision': os.environ['GITHUB_SHA'], 'image': os.environ['IMAGE_NAME'], 'digest': digest}, output)
+        PY
+      if: (vars.CI_SOURCE_EVENT || github.event_name) != 'pull_request' && (vars.CI_SOURCE_REF || github.ref) == 'refs/heads/main'
+    - uses: actions/upload-artifact@v4
+      with:
+        name: image-metadata
+        path: image-metadata.json
+        if-no-files-found: error
+      if: (vars.CI_SOURCE_EVENT || github.event_name) != 'pull_request' && (vars.CI_SOURCE_REF || github.ref) == 'refs/heads/main'

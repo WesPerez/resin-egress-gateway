@@ -5,7 +5,7 @@ COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
 ARG VERSION=dev
-RUN go test ./... && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
     -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
     -o /out/resin-egress-gateway ./cmd/resin-egress-gateway
 
